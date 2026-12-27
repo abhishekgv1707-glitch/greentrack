@@ -3,7 +3,7 @@ import {useState,useEffect,useRef} from 'react'
 import {Sprout,EllipsisVertical,X,QrCode,Plus,MapPin,Download} from 'lucide-react'
 import {QRCodeSVG} from 'qrcode.react'
 
-import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid} from 'recharts'
+
 import './App.css'
 import FieldMonitoring from './FieldMonitoring'
 const base=import.meta.env.VITE_SUPABASE_URL
@@ -11,14 +11,20 @@ const apiKey=import.meta.env.VITE_SUPABASE_ANON_KEY
 const adminId='6feee33a-e6da-424e-837b-f9ae50724176'
 async function request(path,token,body,method='GET'){
  if(!base||!apiKey)throw new Error('Database configuration missing.')
- const res=await fetch(base.replace(/\/$/,'')+path,{method,headers:{apikey:apiKey,...(token?{Authorization:'Bearer '+token}:{}),'Content-Type':'application/json',Prefer:'return=minimal'},...(body?{body:JSON.stringify(body)}:{})})
+ const controller=new AbortController()
+ const timer=setTimeout(()=>controller.abort(),method==='GET'?15000:30000)
+ try{
+ const res=await fetch(base.replace(/\/$/,'')+path,{signal:controller.signal,method,headers:{apikey:apiKey,...(token?{Authorization:'Bearer '+token}:{}),'Content-Type':'application/json',Prefer:'return=minimal'},...(body?{body:JSON.stringify(body)}:{})})
  const raw=await res.text();let data;try{data=JSON.parse(raw)}catch{data=raw}
  if(!res.ok)throw new Error(data?.message||data?.msg||data?.error_description||'Database request failed ('+res.status+')')
  return data
+ }catch(e){
+   if(controller.signal.aborted)throw Error(method==='GET'?'Connection timed out. Check your network and retry.':'Request timed out. Refresh to check before submitting again.')
+   throw e
+ }finally{clearTimeout(timer)}
 }
 async function readPlants(){
- const [plants,measurements,logs]=await Promise.all(['plants?select=*&order=id','measurements?select=*&order=measured_on.asc.nullsfirst,id.asc','maintenance_logs?select=*&order=activity_date.desc,id.desc'].map(x=>request('/rest/v1/'+x)))
- const photos=await request('/rest/v1/field_inspections?select=plant_id,photo_path,checked_on,id&photo_path=not.is.null&order=checked_on.desc,id.desc')
+ const [plants,measurements,logs,photos]=await Promise.all(['plants?select=*&order=id','measurements?select=*&order=measured_on.asc.nullsfirst,id.asc','maintenance_logs?select=*&order=activity_date.desc,id.desc','field_inspections?select=plant_id,photo_path,checked_on,id&photo_path=not.is.null&order=checked_on.desc,id.desc'].map(x=>request('/rest/v1/'+x)))
  return plants.map(p=>({...p,photo:photos.find(r=>r.plant_id===p.id),measurements:measurements.filter(m=>m.plant_id===p.id).map(m=>({measured:m.measured_on||m.label||"Undated",date:m.label||m.measured_on||'Undated',height:Number(m.height)})),logs:logs.filter(l=>l.plant_id===p.id).map(l=>({date:l.activity_date,task:l.activity,note:l.notes}))}))
 }
 function PlantPhoto({plant}){
@@ -27,6 +33,18 @@ function PlantPhoto({plant}){
  return <div style={{marginBottom:16,borderRadius:12,overflow:'hidden',background:'#e7efe4'}}>{plant.photo&&!failed?<img loading="lazy" alt={plant.name+' photograph'} src={base+'/storage/v1/object/public/plant-photos/'+plant.photo.photo_path} onError={()=>setFailed(true)} style={{display:'block',width:'100%',height:220,objectFit:'cover'}}/>:<div style={{height:180,display:'grid',placeContent:'center',justifyItems:'center',gap:8}}><Sprout size={42}/><span>{failed?'Photo unavailable':'No photograph yet'}</span></div>}</div>
 }
 const today=()=>new Date().toLocaleDateString('en-CA')
+function GrowthPlot({p}){
+ const [lib,setLib]=useState(null)
+ useEffect(()=>{
+   let active=true
+   import('recharts').then(m=>{if(active)setLib(m)}).catch(()=>{if(active)setLib(false)})
+   return ()=>{active=false}
+ },[])
+ if(lib===null)return <p role="status">Loading chart…</p>
+ if(!lib)return <p>Chart unavailable. Reload to retry.</p>
+ const {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid}=lib
+ return <ResponsiveContainer width="100%" height="100%"><LineChart data={p.measurements}><CartesianGrid strokeDasharray="3 3"/><XAxis dataKey="measured" tick={{fontSize:10}}/><YAxis width={40}/><Tooltip/><Line type="linear" dataKey="height" stroke="#287144" strokeWidth={3} isAnimationActive={false}/></LineChart></ResponsiveContainer>
+}
 function Scanner({onScan}){
  const ref=useRef(onScan),[failure,setFailure]=useState('')
  useEffect(()=>{ref.current=onScan},[onScan])
@@ -209,7 +227,14 @@ useEffect(()=>{
   return ()=>clearTimeout(timer)
 },[notice])
 async function refresh(){setPlants(await readPlants())}
-useEffect(()=>{readPlants().then(setPlants).catch(e=>setError(e.message)).finally(()=>setLoading(false))},[])
+const independent=path==='/login'||path==='/admin'||path==='/admin/dashboard'
+useEffect(()=>{
+ let active=true
+ if(independent){setLoading(false);return}
+ setLoading(true)
+ readPlants().then(rows=>{if(active)setPlants(rows)}).catch(e=>{if(active)setError(e.message)}).finally(()=>{if(active)setLoading(false)})
+ return ()=>{active=false}
+},[independent])
 async function login(e){e.preventDefault();const f=new FormData(e.currentTarget);setBusy(true);try{const a=await request('/auth/v1/token?grant_type=password',null,{email:f.get('email'),password:f.get('password')},'POST');if(a.user?.id!==adminId)throw new Error('Administrator access required.');setSession(a);navigate(route.state?.from||'/admin/dashboard',{replace:true});setNotice('Administrator signed in.')}catch(e){setError(e.message)}finally{setBusy(false)}}
 async function write(fn){if(!admin||busy)return;setBusy(true);setError('');try{await fn();await refresh();setNotice('Saved to shared database.')}catch(e){setError(e.message);try{await refresh()}catch{/* retain error */}}finally{setBusy(false)}}
 const p=plants.find(x=>x.id===requestedId)||{id:'',name:'No plant selected',location:'',planted:'',health:'Not assessed',measurements:[],logs:[]}
@@ -246,7 +271,7 @@ if(path==='/admin/register')return <section id="register"><div className="headin
 </select></label><Guide name={species}/><label>Location<input name="location" required/></label><label>Plantation date<input name="date" type="date" defaultValue={today()} required/></label><label>Initial height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1"/></label><p>Leave height blank if not measured. Add your initial photo on the next page.</p><button className="button" disabled={busy}>Register plant</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>;
 if(path==='/scan')return <section id="scan"><div className="heading"><h2>Scan a plant QR</h2><p>Camera access requires HTTPS or localhost. You can also enter an ID.</p></div><article className="chart"><button className="button" onClick={()=>setScan(!scan)}>{scan?'Close scanner':'Open camera / image scanner'}</button>{scan&&<Scanner onScan={scanned}/>}<form onSubmit={e=>{e.preventDefault();scanned(String(new FormData(e.currentTarget).get('code')).trim().toUpperCase())}}><label>Plant ID<input name="code" placeholder="GT-01" required/></label><button className="secondary">Find plant</button></form></article></section>;
 if(requestedId&&path===plantPath)return <section className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name}</h2><p>{p.location} · Planted {p.planted}</p><p>{p.health} · Initial {p.measurements.length?initial+' cm':'Not measured'} · Latest {p.measurements.length?current+' cm':'Not measured'}</p></div><div className="route-actions"><Link className="button" to={plantPath+'/growth'}>Growth & Photos</Link><Link className="secondary" to={plantPath+'/maintenance'}>Maintenance History</Link>{admin?<><Link className="secondary" to={'/admin/inspection/'+encodeURIComponent(p.id)}>Field Inspection</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link></>:<Link className="secondary" to="/login" state={{from:path}}>Administrator sign in</Link>}</div><PlantSummary key={p.id} plant={p}/><article className="chart"><PlantPhoto plant={p}/>{p.photo&&<p>Photo record: {p.photo.checked_on}</p>}</article><article className="qr-paper"><QRCodeSVG value={url.href} size={180} marginSize={4}/><strong>{p.id} · {p.name}</strong><p>QR opens this plant ID. Records are shared across devices.</p></article></section>;
-if(requestedId&&path===plantPath+'/growth')return <><section id="profile" className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name} · Growth record</h2><p>{p.location} · Planted {p.planted}</p></div><div className="stats profile-stats">{[[p.measurements.length?initial+' cm':'Not measured','Initial'],[p.measurements.length?current+' cm':'Not measured','Latest'],[p.measurements.length>1?Number(growth.toFixed(2))+' cm':'—','Change'],[p.measurements.length>1&&initial?(growth/initial*100).toFixed(1)+'%':'—','Relative growth']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div><article className="chart"><div className="route-actions">{admin&&<><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link><Link className="secondary" to={plantPath+'/maintenance'}>Record watering / care</Link></>}</div><h3>Height history (cm)</h3><div style={{height:250,minWidth:0}}>{p.measurements.length?<ResponsiveContainer width="100%" height="100%"><LineChart data={p.measurements}><CartesianGrid strokeDasharray="3 3"/><XAxis dataKey="measured" tick={{fontSize:10}}/><YAxis width={40}/><Tooltip/><Line type="linear" dataKey="height" stroke="#287144" strokeWidth={3} isAnimationActive={false}/></LineChart></ResponsiveContainer>:<p>Add a measurement to start the chart.</p>}</div>{admin&&p.id?<form onSubmit={measure}><h3>Add measurement</h3><label>Date<input name="date" type="date" defaultValue={today()} required/></label><label>Height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1" required/></label><button className="button" disabled={busy}>Save measurement</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
+if(requestedId&&path===plantPath+'/growth')return <><section id="profile" className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name} · Growth record</h2><p>{p.location} · Planted {p.planted}</p></div><div className="stats profile-stats">{[[p.measurements.length?initial+' cm':'Not measured','Initial'],[p.measurements.length?current+' cm':'Not measured','Latest'],[p.measurements.length>1?Number(growth.toFixed(2))+' cm':'—','Change'],[p.measurements.length>1&&initial?(growth/initial*100).toFixed(1)+'%':'—','Relative growth']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div><article className="chart"><div className="route-actions">{admin&&<><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link><Link className="secondary" to={plantPath+'/maintenance'}>Record watering / care</Link></>}</div><h3>Height history (cm)</h3><div style={{height:250,minWidth:0}}>{p.measurements.length?<GrowthPlot p={p}/>:<p>Add a measurement to start the chart.</p>}</div>{admin&&p.id?<form onSubmit={measure}><h3>Add measurement</h3><label>Date<input name="date" type="date" defaultValue={today()} required/></label><label>Height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1" required/></label><button className="button" disabled={busy}>Save measurement</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
 if(requestedId&&path===plantPath+'/maintenance')return <section id="maintenance" className="soft"><div className="heading"><h2>Maintenance · {p.id}</h2><p>{p.name} · {weekly(p).summary}</p></div><article className="chart">{admin&&p.id?<form onSubmit={maintain}><label>Date<input name="date" type="date" min={p.planted} max={today()} defaultValue={today()} required/></label><label>Activity<select name="task"><option>Watering</option><option>Weeding</option><option>Inspection</option><option>Protection</option></select></label><label>Health<select name="health" key={p.id} defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Critical','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><label>Notes<textarea name="note" rows="3"/></label><button className="button" disabled={busy}>Save care log</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}<h3>Care history</h3>{p.logs.length?p.logs.map((l,i)=><div className="log" key={i}><strong>{l.task} · {l.date}</strong><p>{l.note}</p></div>):<p>No care logs yet.</p>}</article></section>;
 if(requestedId&&path.startsWith('/admin/inspection/'))return <>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
 return <section><h2>Page not found</h2><Link to="/">Return home</Link></section>;
