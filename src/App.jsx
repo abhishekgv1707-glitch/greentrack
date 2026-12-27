@@ -2,7 +2,7 @@ import {BrowserRouter,Link,Navigate,useLocation,useNavigate,matchPath} from 'rea
 import {useState,useEffect,useRef} from 'react'
 import {Sprout,Menu,X,QrCode,Plus,MapPin,Download} from 'lucide-react'
 import {QRCodeSVG} from 'qrcode.react'
-import {Html5QrcodeScanner} from 'html5-qrcode'
+
 import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid} from 'recharts'
 import './App.css'
 import FieldMonitoring from './FieldMonitoring'
@@ -19,7 +19,7 @@ async function request(path,token,body,method='GET'){
 async function readPlants(){
  const [plants,measurements,logs]=await Promise.all(['plants?select=*&order=id','measurements?select=*&order=measured_on.asc.nullsfirst,id.asc','maintenance_logs?select=*&order=activity_date.desc,id.desc'].map(x=>request('/rest/v1/'+x)))
  const photos=await request('/rest/v1/field_inspections?select=plant_id,photo_path,checked_on,id&photo_path=not.is.null&order=checked_on.desc,id.desc')
- return plants.map(p=>({...p,photo:photos.find(r=>r.plant_id===p.id),measurements:measurements.filter(m=>m.plant_id===p.id).map(m=>({date:m.label||m.measured_on||'Undated',height:Number(m.height)})),logs:logs.filter(l=>l.plant_id===p.id).map(l=>({date:l.activity_date,task:l.activity,note:l.notes}))}))
+ return plants.map(p=>({...p,photo:photos.find(r=>r.plant_id===p.id),measurements:measurements.filter(m=>m.plant_id===p.id).map(m=>({measured:m.measured_on||m.label||"Undated",date:m.label||m.measured_on||'Undated',height:Number(m.height)})),logs:logs.filter(l=>l.plant_id===p.id).map(l=>({date:l.activity_date,task:l.activity,note:l.notes}))}))
 }
 function PlantPhoto({plant}){
  const [failed,setFailed]=useState(false)
@@ -27,10 +27,93 @@ function PlantPhoto({plant}){
  return <div style={{marginBottom:16,borderRadius:12,overflow:'hidden',background:'#e7efe4'}}>{plant.photo&&!failed?<img loading="lazy" alt={plant.name+' photograph'} src={base+'/storage/v1/object/public/plant-photos/'+plant.photo.photo_path} onError={()=>setFailed(true)} style={{display:'block',width:'100%',height:220,objectFit:'cover'}}/>:<div style={{height:180,display:'grid',placeContent:'center',justifyItems:'center',gap:8}}><Sprout size={42}/><span>{failed?'Photo unavailable':'No photograph yet'}</span></div>}</div>
 }
 const today=()=>new Date().toLocaleDateString('en-CA')
-function Scanner({onScan}){const ref=useRef(onScan);useEffect(()=>{ref.current=onScan},[onScan]);useEffect(()=>{const s=new Html5QrcodeScanner('reader',{fps:10,qrbox:220},false);s.render(value=>ref.current(value),()=>{});return()=>{s.clear().catch(()=>{})}},[]);return <div id="reader"/>}
+function Scanner({onScan}){
+ const ref=useRef(onScan),[failure,setFailure]=useState('')
+ useEffect(()=>{ref.current=onScan},[onScan])
+ useEffect(()=>{
+   let active=true,scanner
+   import('html5-qrcode').then(({Html5QrcodeScanner})=>{
+     if(!active)return
+     scanner=new Html5QrcodeScanner('reader',{fps:10,qrbox:220},false)
+     scanner.render(value=>ref.current(value),()=>{})
+   }).catch(()=>{if(active)setFailure('Scanner unavailable. Open the plant catalogue or retry.')})
+   return ()=>{active=false;scanner?.clear().catch(()=>{})}
+ },[])
+ return <><div id="reader"/>{failure&&<p role="alert">{failure}</p>}</>
+}
+const guidance = {
+  Neem:'Full sun · warm, free-draining soil. Avoid standing water.',
+  Mango:'Full sun · warm, frost-free site with fertile, well-drained soil.',
+  Banyan:'Sunny, warm site · deep soil. Allow ample space for spreading roots.',
+  Peepal:'Full sun · warm site with good drainage. Keep roots clear of walls.',
+  Jamun:'Sunny, warm site · deep loam. Check moisture closely in dry spells.',
+  Guava:'Full sun · warm, well-drained soil. Protect young growth from frost.',
+  'Indian Gooseberry (Amla)':'Full sun · warm conditions and well-drained soil.',
+  Ashoka:'Confirm the species first. True Ashoka prefers moist, drained soil and shelter during establishment.',
+  'Honge (Pongamia)':'Full sun · warm site. Keep the root ball moist during establishment.',
+  Tamarind:'Full sun · warm site with deep, well-drained soil.',
+  Jackfruit:'Full sun · warm and humid. Keep soil moist with good drainage.',
+  Coconut:'Full sun · humid conditions around 27–30 °C and well-aerated soil.',
+  Teak:'Full sun · warm site with deep, fertile soil and good drainage.',
+  Sandalwood:'Warm, sunny site · well-drained soil. Confirm a suitable host plant with the nursery.',
+  Gulmohar:'Full sun · warm, frost-free site. Allow space for the canopy and ensure drainage.'
+}
+function Guide({name}){
+  if(!name)return null
+  return <aside className="gt-guide"><strong>{name} · suggested care</strong>
+    <p>{guidance[name] || 'Confirm the species, sunlight and drainage requirements with the nursery.'}</p>
+    <small>For new saplings, check moisture daily for two weeks, then every 2–3 days through week 12. Water if the root ball is drying. Adjust for rain and local advice.</small>
+  </aside>
+}
+function weekly(p,now=new Date()){
+  const monday=new Date(now.getFullYear(),now.getMonth(),now.getDate()-(now.getDay()+6)%7)
+  const local=d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')
+  const start=local(monday),end=local(now)
+  const count=p.logs.filter(l=>l.task==='Watering'&&l.date>=start&&l.date<=end).length
+  const remaining=Math.max(0,(p.watering_target??0)-count)
+  return {count,remaining,summary:p.watering_target==null?'Set a watering target':p.watering_target===0?'No watering scheduled':remaining?remaining+' more this week · check soil first':'Weekly target met'}
+}
+function Status({plant}){
+  const {count,summary}=weekly(plant)
+  return <div className="gt-status"><span data-health={plant.health}>{plant.health}</span>
+    {plant.health!=='Dead'&&<Link to={'/plants/'+encodeURIComponent(plant.id)+'/maintenance'}>Watering · {count} logged since Monday<br/>{summary} →</Link>}
+  </div>
+}
+function Report({plant:p,inspections}){
+  const first=p.measurements[0]?.height,last=p.measurements.at(-1)?.height
+  const change=p.measurements.length>1&&first>0?((last-first)/first*100).toFixed(1)+'%':'Pending two measurements'
+  function download(){
+    const lines=['GreenTrack · '+p.name+' ('+p.id+')','Location: '+p.location,'Planted: '+p.planted,'Health: '+p.health,'Height change: '+change,
+      'Watering this week: '+weekly(p).count+' / '+(p.watering_target??'unset'),'Care: '+(p.care_requirements||guidance[p.name]||'Unspecified'),
+      '', 'Height measurements',...p.measurements.map(m=>m.measured+' · '+m.height+' cm'),
+      '', 'Inspections',...inspections.map(r=>[r.checked_on,r.inspection_week?'Week '+r.inspection_week:'',r.condition,r.height!=null?r.height+' cm':'',r.notes,r.photo_path?base+'/storage/v1/object/public/plant-photos/'+r.photo_path:''].filter(Boolean).join(' · ')),
+      '', 'Care log',...p.logs.map(l=>[l.date,l.task,l.note].filter(Boolean).join(' · '))]
+    const a=document.createElement('a')
+    a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'}))
+    a.download='GreenTrack-'+p.id+'.txt'
+    a.click()
+    setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+  }
+  return <div className="gt-report"><strong>Height change · {change}</strong><button disabled={!inspections} className="secondary" onClick={download}><Download size={17}/> {inspections?'Download report (.txt)':'Report unavailable'}</button></div>
+}
+
+function PlantSummary({plant}){
+ const [rows,setRows]=useState(null),[failure,setFailure]=useState('')
+ useEffect(()=>{
+   let active=true
+   request('/rest/v1/field_inspections?plant_id=eq.'+encodeURIComponent(plant.id)+'&order=checked_on.asc,id.asc')
+     .then(data=>{if(active)setRows(data)}).catch(e=>{if(active)setFailure(e.message)})
+   return ()=>{active=false}
+ },[plant.id])
+ return <article className="chart"><Status plant={plant}/>
+ {failure?<p role="alert">Cannot load inspections. {failure}</p>:rows?<Report plant={plant} inspections={rows}/>:<p>Preparing report…</p>}
+ {plant.care_requirements&&<p>Saved care plan · {plant.care_requirements}</p>}
+ <Guide name={plant.name}/></article>
+}
 function App(){
+const [species,setSpecies]=useState('')
  const route=useLocation(),navigate=useNavigate(); const path=route.pathname; const match=matchPath({path:"/plants/:id/*",end:true},path)||matchPath("/admin/inspection/:id",path)||matchPath("/admin/edit/:id",path); const requestedId=match?.params.id;
- useEffect(()=>{window.scrollTo(0,0)},[path]);
+ useEffect(()=>{setSpecies("");setMenu(false);window.scrollTo(0,0)},[path]);
 const [plants,setPlants]=useState([]),[search,setSearch]=useState(''),[filter,setFilter]=useState('All'),[menu,setMenu]=useState(false),[scan,setScan]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('')
 const [session,setSession]=useState(()=>{try{return JSON.parse(sessionStorage.getItem("gt-admin")||"null")}catch{return null}}),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true)
 useEffect(()=>{if(path!=='/scan')setScan(false)},[path]);
@@ -65,17 +148,17 @@ if(requestedId&&loading)return <section><p>Loading plant…</p></section>;
 if(requestedId&&!p.id)return <section><h2>Plant not found</h2><Link to="/plants">Explore plants</Link></section>;
 if(path==='/')return <><section className="hero" id="home"><div><span className="tag">SJBIT · COMMUNITY AFFORESTATION</span><h1>Grow a greener <em>tomorrow.</em></h1><p>Register saplings, monitor growth and maintain a digital record of plantation activities.</p><div className="actions"><Link className="button" to="/plants"><Sprout size={18}/> Explore plants</Link><Link className="secondary" to="/scan"><QrCode size={18}/> Scan QR</Link><Link className="secondary" to={admin?"/admin":"/login"}>Admin access</Link></div></div><div className="visual"><Sprout size={100}/><h2>Plant. Protect.<br/>Track. Grow.</h2><span>{plants.length} registered plant records</span></div></section><div className="stats">{[[plants.length,'Registered'],[plants.filter(x=>x.health==='Healthy').length,'Healthy'],[plants.reduce((n,x)=>n+x.measurements.length,0),'Measurements'],[plants.reduce((n,x)=>n+x.logs.length,0),'Care logs']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div></>;
 if(path==='/login')return <section id="admin"><article className="chart">{admin?<><p>Administrator signed in</p><button className="secondary" onClick={()=>{setSession(null);navigate('/login')}}>Sign out</button></>:<form onSubmit={login}><h3>Administrator login</h3><label>Email<input name="email" type="email" required/></label><label>Password<input name="password" type="password" required/></label><button className="button" disabled={busy}>Sign in</button></form>}{loading&&<p>Loading shared records…</p>}</article></section>;
-if(path==='/plants')return <section id="plants"><div className="heading"><h2>Plant catalogue</h2><p>Search and select a plant to view its record.</p></div><div className="filters"><input aria-label="Search plants" placeholder="Search name, ID or location" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="Health filter" value={filter} onChange={e=>setFilter(e.target.value)}>{['All','Healthy','Needs care','Not assessed','Dead'].map(x=><option key={x}>{x}</option>)}</select></div><div className="plant-grid">{visible.map(x=><article key={x.id}><PlantPhoto plant={x}/><span className="tag">{x.id}</span><h3>{x.name}</h3><p><MapPin size={15}/> {x.location}</p><p>{x.health} · {(x.measurements.at(-1)?.height??'—')} cm</p><button className="button" onClick={()=>select(x.id)}>Open record</button></article>)}</div>{!visible.length&&<p>No matching plants.</p>}</section>;
-if(path==='/admin')return <><section><div className="heading"><h2>Admin Dashboard</h2><p>Manage plantation records</p></div><div className="route-actions"><Link className="button" to="/admin/register"><Plus size={18}/> Register plant</Link><button className="secondary" onClick={()=>{setSession(null);navigate('/login')}}>Sign out</button></div><div className="plant-grid">{plants.map(x=><article key={x.id}><span className="tag">{x.id}</span><h3>{x.name}</h3><div className="route-actions"><Link className="button" to={'/admin/inspection/'+encodeURIComponent(x.id)}>Field Inspection</Link><Link className="secondary" to={'/plants/'+encodeURIComponent(x.id)}>Plant Profile</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(x.id)}>Edit details</Link></div></article>)}</div></section><section><div className="heading"><h2>Project & records</h2><p>Department of ISE · SJB Institute of Technology · Community afforestation</p><p>Records are stored in the shared database. Export a backup if needed.</p><button className="button" onClick={exportData}><Download size={18}/> Export records</button></div></section></>;
+if(path==='/plants')return <section id="plants"><div className="heading"><h2>Plant catalogue</h2><p>Search and select a plant to view its record.</p></div><div className="filters"><input aria-label="Search plants" placeholder="Search name, ID or location" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="Health filter" value={filter} onChange={e=>setFilter(e.target.value)}>{['All','Healthy','Needs care','Critical','Not assessed','Dead'].map(x=><option key={x}>{x}</option>)}</select></div><div className="plant-grid">{visible.map(x=><article key={x.id}><PlantPhoto plant={x}/><span className="tag">{x.id}</span><h3>{x.name}</h3><p><MapPin size={15}/> {x.location}</p><p><span data-health={x.health}>{x.health}</span> · {(x.measurements.at(-1)?.height??'—')} cm</p><button className="button" onClick={()=>select(x.id)}>Open record</button></article>)}</div>{!visible.length&&<p>No matching plants.</p>}</section>;
+if(path==='/admin')return <><section><div className="heading"><h2>Admin Dashboard</h2><p>{plants.filter(x=>x.health!=='Dead'&&weekly(x).remaining>0).length} below weekly watering target · {plants.filter(x=>['Critical','Needs care'].includes(x.health)).length} need attention</p></div><div className="route-actions"><Link className="button" to="/admin/register"><Plus size={18}/> Register plant</Link><button className="secondary" onClick={()=>{setSession(null);navigate('/login')}}>Sign out</button></div><div className="plant-grid">{plants.map(x=><article key={x.id}><span className="tag">{x.id}</span><h3>{x.name}</h3><Status plant={x}/><div className="route-actions"><Link className="button" to={'/admin/inspection/'+encodeURIComponent(x.id)}>Field Inspection</Link><Link className="secondary" to={'/plants/'+encodeURIComponent(x.id)}>Plant Profile</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(x.id)}>Edit details</Link></div></article>)}</div></section><section><div className="heading"><h2>Project & records</h2><p>Department of ISE · SJB Institute of Technology · Community afforestation</p><p>Records are stored in the shared database. Export a backup if needed.</p><button className="button" onClick={exportData}><Download size={18}/> Export records</button></div></section></>;
 if(requestedId&&path.startsWith('/admin/edit/'))return <section><div className="heading"><h2>Edit {p.id}</h2></div><article className="chart"><form key={p.id} onSubmit={edit}><label>Species<input name="name" defaultValue={p.name} required/></label><label>Location<input name="location" defaultValue={p.location} required/></label><label>Plantation date<input name="date" type="date" defaultValue={p.planted} max={today()} required/></label><label>Health<select name="health" defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><button className="button" disabled={busy}>Save details</button></form></article></section>;
-if(path==='/admin/register')return <section id="register"><div className="heading"><h2>Register a sapling</h2></div><article className="chart">{admin?<form onSubmit={register}><label>Unique plant ID<input name="id" placeholder="GT-02" pattern="[A-Za-z0-9-]+" required/></label><label>Species<select name="name" defaultValue="" required>
+if(path==='/admin/register')return <section id="register"><div className="heading"><h2>Register a sapling</h2></div><article className="chart">{admin?<form onSubmit={register}><label>Unique plant ID<input name="id" placeholder="GT-02" pattern="[A-Za-z0-9-]+" required/></label><label>Species<select name="name" onChange={e=>setSpecies(e.target.value)} defaultValue="" required>
 <option value="" disabled>Select plant species</option>
 {['Neem','Mango','Banyan','Peepal','Jamun','Guava','Indian Gooseberry (Amla)','Ashoka','Honge (Pongamia)','Tamarind','Jackfruit','Coconut','Teak','Sandalwood','Gulmohar','Other'].map(s=><option key={s} value={s}>{s}</option>)}
-</select></label><label>Location<input name="location" required/></label><label>Plantation date<input name="date" type="date" defaultValue={today()} required/></label><label>Initial height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1"/></label><p>Leave height blank if not measured. Add your initial photo on the next page.</p><button className="button" disabled={busy}>Register plant</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>;
+</select></label><Guide name={species}/><label>Location<input name="location" required/></label><label>Plantation date<input name="date" type="date" defaultValue={today()} required/></label><label>Initial height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1"/></label><p>Leave height blank if not measured. Add your initial photo on the next page.</p><button className="button" disabled={busy}>Register plant</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>;
 if(path==='/scan')return <section id="scan"><div className="heading"><h2>Scan a plant QR</h2><p>Camera access requires HTTPS or localhost. You can also enter an ID.</p></div><article className="chart"><button className="button" onClick={()=>setScan(!scan)}>{scan?'Close scanner':'Open camera / image scanner'}</button>{scan&&<Scanner onScan={scanned}/>}<form onSubmit={e=>{e.preventDefault();scanned(String(new FormData(e.currentTarget).get('code')).trim().toUpperCase())}}><label>Plant ID<input name="code" placeholder="GT-01" required/></label><button className="secondary">Find plant</button></form></article></section>;
-if(requestedId&&path===plantPath)return <section className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name}</h2><p>{p.location} · Planted {p.planted}</p><p>{p.health} · Initial {p.measurements.length?initial+' cm':'Not measured'} · Latest {p.measurements.length?current+' cm':'Not measured'}</p></div><div className="route-actions"><Link className="button" to={plantPath+'/growth'}>Growth & Photos</Link><Link className="secondary" to={plantPath+'/maintenance'}>Maintenance History</Link>{admin?<><Link className="secondary" to={'/admin/inspection/'+encodeURIComponent(p.id)}>Field Inspection</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link></>:<Link className="secondary" to="/login" state={{from:path}}>Administrator sign in</Link>}</div><article className="chart"><PlantPhoto plant={p}/>{p.photo&&<p>Photo record: {p.photo.checked_on}</p>}</article><article className="qr-paper"><QRCodeSVG value={url.href} size={180} marginSize={4}/><strong>{p.id} · {p.name}</strong><p>QR opens this plant ID. Records are shared across devices.</p></article></section>;
-if(requestedId&&path===plantPath+'/growth')return <><section id="profile" className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name} · Growth record</h2><p>{p.location} · Planted {p.planted}</p></div><div className="stats profile-stats">{[[p.measurements.length?initial+' cm':'Not measured','Initial'],[p.measurements.length?current+' cm':'Not measured','Latest'],[p.measurements.length>1?growth+' cm':'—','Change'],[p.measurements.length>1&&initial?(growth/initial*100).toFixed(1)+'%':'—','Relative growth']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div><article className="chart"><div className="route-actions">{admin&&<><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link><Link className="secondary" to={plantPath+'/maintenance'}>Record watering / care</Link></>}</div><h3>Height history (cm)</h3><div style={{height:250,minWidth:0}}><ResponsiveContainer width="100%" height="100%"><LineChart data={p.measurements}><CartesianGrid strokeDasharray="3 3"/><XAxis dataKey="date" tick={{fontSize:10}}/><YAxis width={40}/><Tooltip/><Line type="linear" dataKey="height" stroke="#287144" strokeWidth={3}/></LineChart></ResponsiveContainer></div>{admin&&p.id?<form onSubmit={measure}><h3>Add measurement</h3><label>Date<input name="date" type="date" defaultValue={today()} required/></label><label>Height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1" required/></label><button className="button" disabled={busy}>Save measurement</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
-if(requestedId&&path===plantPath+'/maintenance')return <section id="maintenance" className="soft"><div className="heading"><h2>Maintenance · {p.id}</h2><p>Select a plant in the catalogue before recording care.</p></div><article className="chart">{admin&&p.id?<form onSubmit={maintain}><label>Date<input name="date" type="date" defaultValue={today()} required/></label><label>Activity<select name="task"><option>Watering</option><option>Weeding</option><option>Inspection</option><option>Protection</option></select></label><label>Health<select name="health" key={p.id} defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><label>Notes<textarea name="note" rows="3"/></label><button className="button" disabled={busy}>Save care log</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}<h3>Care history</h3>{p.logs.length?p.logs.map((l,i)=><div className="log" key={i}><strong>{l.task} · {l.date}</strong><p>{l.note}</p></div>):<p>No care logs yet.</p>}</article></section>;
+if(requestedId&&path===plantPath)return <section className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name}</h2><p>{p.location} · Planted {p.planted}</p><p>{p.health} · Initial {p.measurements.length?initial+' cm':'Not measured'} · Latest {p.measurements.length?current+' cm':'Not measured'}</p></div><div className="route-actions"><Link className="button" to={plantPath+'/growth'}>Growth & Photos</Link><Link className="secondary" to={plantPath+'/maintenance'}>Maintenance History</Link>{admin?<><Link className="secondary" to={'/admin/inspection/'+encodeURIComponent(p.id)}>Field Inspection</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link></>:<Link className="secondary" to="/login" state={{from:path}}>Administrator sign in</Link>}</div><PlantSummary key={p.id} plant={p}/><article className="chart"><PlantPhoto plant={p}/>{p.photo&&<p>Photo record: {p.photo.checked_on}</p>}</article><article className="qr-paper"><QRCodeSVG value={url.href} size={180} marginSize={4}/><strong>{p.id} · {p.name}</strong><p>QR opens this plant ID. Records are shared across devices.</p></article></section>;
+if(requestedId&&path===plantPath+'/growth')return <><section id="profile" className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name} · Growth record</h2><p>{p.location} · Planted {p.planted}</p></div><div className="stats profile-stats">{[[p.measurements.length?initial+' cm':'Not measured','Initial'],[p.measurements.length?current+' cm':'Not measured','Latest'],[p.measurements.length>1?Number(growth.toFixed(2))+' cm':'—','Change'],[p.measurements.length>1&&initial?(growth/initial*100).toFixed(1)+'%':'—','Relative growth']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div><article className="chart"><div className="route-actions">{admin&&<><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link><Link className="secondary" to={plantPath+'/maintenance'}>Record watering / care</Link></>}</div><h3>Height history (cm)</h3><div style={{height:250,minWidth:0}}>{p.measurements.length?<ResponsiveContainer width="100%" height="100%"><LineChart data={p.measurements}><CartesianGrid strokeDasharray="3 3"/><XAxis dataKey="measured" tick={{fontSize:10}}/><YAxis width={40}/><Tooltip/><Line type="linear" dataKey="height" stroke="#287144" strokeWidth={3} isAnimationActive={false}/></LineChart></ResponsiveContainer>:<p>Add a measurement to start the chart.</p>}</div>{admin&&p.id?<form onSubmit={measure}><h3>Add measurement</h3><label>Date<input name="date" type="date" defaultValue={today()} required/></label><label>Height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1" required/></label><button className="button" disabled={busy}>Save measurement</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
+if(requestedId&&path===plantPath+'/maintenance')return <section id="maintenance" className="soft"><div className="heading"><h2>Maintenance · {p.id}</h2><p>{p.name} · {weekly(p).summary}</p></div><article className="chart">{admin&&p.id?<form onSubmit={maintain}><label>Date<input name="date" type="date" min={p.planted} max={today()} defaultValue={today()} required/></label><label>Activity<select name="task"><option>Watering</option><option>Weeding</option><option>Inspection</option><option>Protection</option></select></label><label>Health<select name="health" key={p.id} defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Critical','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><label>Notes<textarea name="note" rows="3"/></label><button className="button" disabled={busy}>Save care log</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}<h3>Care history</h3>{p.logs.length?p.logs.map((l,i)=><div className="log" key={i}><strong>{l.task} · {l.date}</strong><p>{l.note}</p></div>):<p>No care logs yet.</p>}</article></section>;
 if(requestedId&&path.startsWith('/admin/inspection/'))return <>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
 return <section><h2>Page not found</h2><Link to="/">Return home</Link></section>;
 })()}</main>{(notice||error)&&<div className="notice" role="status">{error||notice}<button aria-label="Dismiss message" onClick={()=>{setNotice('');setError('')}}><X size={18}/></button></div>}<footer><strong>GreenTrack</strong><p>Plant · Protect · Track · Grow</p></footer></>}
