@@ -14,7 +14,7 @@ async function request(path,token,body,method='GET'){
  const controller=new AbortController()
  const timer=setTimeout(()=>controller.abort(),method==='GET'?15000:30000)
  try{
- const res=await fetch(base.replace(/\/$/,'')+path,{signal:controller.signal,method,headers:{apikey:apiKey,...(token?{Authorization:'Bearer '+token}:{}),'Content-Type':'application/json',Prefer:'return=minimal'},...(body?{body:JSON.stringify(body)}:{})})
+ const res=await fetch(base.replace(/\/$/,'')+path,{signal:controller.signal,method,headers:{apikey:apiKey,...(token?{Authorization:'Bearer '+token}:{}),'Content-Type':'application/json',Prefer:method==='DELETE'?'return=representation':'return=minimal'},...(body?{body:JSON.stringify(body)}:{})})
  const raw=await res.text();let data;try{data=JSON.parse(raw)}catch{data=raw}
  if(!res.ok)throw new Error(data?.message||data?.msg||data?.error_description||'Database request failed ('+res.status+')')
  return data
@@ -147,7 +147,54 @@ function reviewPlant(plant,checks,date){
   return {plant,health,tasks,completed:completed.size,latest}
 }
 
+async function removePlant(plant,confirmation,session){
+  if(session?.user?.id!==adminId||!session.access_token)throw Error('Sign in as administrator.')
+  if(!plant.id||confirmation!==plant.id)throw Error('Enter the exact plant ID.')
+  const query=new URLSearchParams({id:'eq.'+plant.id,select:'id'})
+  if(plant.created_at)query.set('created_at','eq.'+plant.created_at)
+  const result=await request('/rest/v1/plants?'+query,session.access_token,null,'DELETE')
+  if(!Array.isArray(result)||result.length!==1||result[0].id!==plant.id){
+    throw Error('Deletion unconfirmed. Refresh records. If the plant remains, check admin delete permissions.')
+  }
+}
+
+function DeleteControl({plant,session,onDeleted}){
+  const dialog=useRef(null)
+  const [typed,setTyped]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('')
+  async function confirm(e){
+    e.preventDefault()
+    if(busy||typed!==plant.id)return
+    setBusy(true)
+    try{
+      await removePlant(plant,typed,session)
+      dialog.current.close()
+      onDeleted(plant.id)
+    }catch(err){setError(err.message);setBusy(false)}
+  }
+  return <>
+    <button type="button" className="secondary" style={{color:'#982e22',borderColor:'#e6bcb5',marginTop:12}} onClick={()=>{setTyped('');setError('');dialog.current.showModal()}}>Delete plant</button>
+    <dialog ref={dialog} aria-label="Confirm plant deletion" onCancel={e=>{if(busy)e.preventDefault()}} style={{width:'min(92vw,420px)',border:0,borderRadius:18,padding:22,color:'#193d31'}}>
+      <form onSubmit={confirm}>
+        <h3>Delete {plant.name} · {plant.id}?</h3>
+        <p>{plant.location} · Planted {plant.planted}</p>
+        <p>This permanently removes the plant and any linked records configured for automatic deletion, including inspections. Photo files remain in storage and may still be public.</p>
+        <label>Type {plant.id} to confirm<input autoComplete="off" spellCheck={false} value={typed} disabled={busy} onChange={e=>setTyped(e.target.value)}/></label>
+        {error&&<p role="alert" style={{color:'#982e22'}}>{error}</p>}
+        <button className="secondary" type="button" disabled={busy} onClick={()=>dialog.current.close()}>Cancel</button>
+        <button className="button" style={{background:'#982e22'}} disabled={busy||!plant.id||typed!==plant.id}>{busy?'Deleting…':'Permanently delete'}</button>
+      </form>
+    </dialog>
+  </>
+}
+
 function AdminDesk({session,logout,exportData,setPlants}){
+  const [deleted,setDeleted]=useState('')
+  function afterDelete(id){
+    const keep=p=>p.id!==id
+    setPlants(current=>current.filter(keep))
+    setData(current=>({...current,plants:current.plants.filter(keep),checks:current.checks.filter(r=>r.plant_id!==id)}))
+    setDeleted(id)
+  }
   const [data,setData]=useState(null),[failure,setFailure]=useState('')
   const [filter,setFilter]=useState('All'),[search,setSearch]=useState(''),[version,setVersion]=useState(0)
   useEffect(()=>{
@@ -179,7 +226,7 @@ function AdminDesk({session,logout,exportData,setPlants}){
       <button onClick={logout}>Sign out</button>
     </aside>
     <div className="desk-body">
-      <h2>Admin dashboard</h2>
+      <h2>Admin dashboard</h2>{deleted&&<p role="status">Deleted {deleted}. Photo files were retained.</p>}
       <p>{records.filter(r=>r.tasks.length).length} of {records.length} plants have open tasks. Choose a category to filter.</p>
       <div className="desk-counts">{['All','Health','Inspections','Watering','Setup'].map(k=>
         <button key={k} aria-pressed={filter===k} onClick={()=>setFilter(k)}><strong>{records.filter(r=>matches(r,k)).length}</strong>{k==='All'?'All plants':k}</button>)}</div>
@@ -194,6 +241,7 @@ function AdminDesk({session,logout,exportData,setPlants}){
           <progress max="4" value={completed} aria-label="Weeks recorded"/>
           <div className="desk-tasks">{tasks.length?tasks.map(([type,label])=><Link key={label} to={type==='Watering'?'/plants/'+id+'/maintenance':'/admin/inspection/'+id}>{label} →</Link>):'No pending tasks'}</div>
           <div className="route-actions"><Link className="button" to={'/admin/inspection/'+id}>Inspections</Link><Link className="secondary" to={'/plants/'+id+'/maintenance'}>Care log</Link><Link className="secondary" to={'/admin/edit/'+id}>Edit details</Link><Link className="secondary" to={'/plants/'+id}>Profile</Link></div>
+          <DeleteControl plant={p} session={session} onDeleted={afterDelete}/>
         </article>
       })}
     </div>
