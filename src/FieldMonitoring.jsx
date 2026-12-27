@@ -1,5 +1,46 @@
 ﻿import {useState,useEffect} from 'react';
 const day=()=>new Date().toLocaleDateString('en-CA')
+async function compressPhoto(file){
+  if(!['image/jpeg','image/png','image/webp'].includes(file.type)){
+    throw Error('Please select a JPEG, PNG or WebP photograph.')
+  }
+
+  const url=URL.createObjectURL(file)
+
+  try{
+    const img=new Image()
+    img.src=url
+    await img.decode()
+
+    const scale=Math.min(1,1600/Math.max(img.width,img.height))
+    const canvas=document.createElement('canvas')
+
+    canvas.width=Math.max(1,Math.round(img.width*scale))
+    canvas.height=Math.max(1,Math.round(img.height*scale))
+
+    const ctx=canvas.getContext('2d')
+    ctx.fillStyle='#ffffff'
+    ctx.fillRect(0,0,canvas.width,canvas.height)
+    ctx.drawImage(img,0,0,canvas.width,canvas.height)
+
+    for(const quality of [0.85,0.7,0.55,0.4]){
+      const blob=await new Promise(resolve=>
+        canvas.toBlob(resolve,'image/jpeg',quality)
+      )
+
+      if(blob && blob.size<=5242880){
+        return new File([blob],'plant-photo.jpg',{
+          type:'image/jpeg'
+        })
+      }
+    }
+
+    throw Error('Unable to compress photograph. Try another image.')
+  }finally{
+    URL.revokeObjectURL(url)
+  }
+}
+
 export default function FieldMonitoring({plant,admin,token,request,base,apiKey,refresh}){
  const [rows,setRows]=useState([]),[error,setError]=useState(''),[busy,setBusy]=useState(false),[gps,setGps]=useState(null),[locating,setLocating]=useState(false)
  const query='/rest/v1/field_inspections?plant_id=eq.'+encodeURIComponent(plant.id)+'&order=checked_on.asc,id.asc'
@@ -7,7 +48,7 @@ export default function FieldMonitoring({plant,admin,token,request,base,apiKey,r
  useEffect(()=>{let active=true;request(query).then(r=>{if(active)setRows(r)}).catch(e=>{if(active)setError(e.message)});return()=>{active=false}},[query,request])
  function locate(){setLocating(true);setGps(null);setError('');if(!navigator.geolocation){setError('GPS unavailable');setLocating(false);return}navigator.geolocation.getCurrentPosition(p=>{setGps({latitude:p.coords.latitude,longitude:p.coords.longitude,accuracy:p.coords.accuracy});setLocating(false)},e=>{setError(e.message);setLocating(false)},{enableHighAccuracy:true,timeout:15000,maximumAge:0})}
  async function save(e){e.preventDefault();if(busy)return;const form=e.currentTarget,f=new FormData(form),file=f.get('photo');setBusy(true);setError('');let path=null;try{
- if(file?.size){if(!gps&&!f.get('historical'))throw Error('Capture GPS at the plant or confirm this is an existing photograph.');if(file.size>5242880||!['image/jpeg','image/png','image/webp'].includes(file.type))throw Error('Use JPEG, PNG or WebP up to 5 MB.');const ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[file.type];path=encodeURIComponent(plant.id)+'/'+crypto.randomUUID()+'.'+ext;const res=await fetch(base+'/storage/v1/object/plant-photos/'+path,{method:'POST',headers:{apikey:apiKey,Authorization:'Bearer '+token,'Content-Type':file.type},body:file});if(!res.ok){path=null;throw Error('Photo upload failed: '+res.status)}}
+ if(file?.size){if(!gps&&!f.get('historical'))throw Error('Capture GPS at the plant or confirm this is an existing photograph.');const compressed=await compressPhoto(file);const ext='jpg';path=encodeURIComponent(plant.id)+'/'+crypto.randomUUID()+'.'+ext;const res=await fetch(base+'/storage/v1/object/plant-photos/'+path,{method:'POST',headers:{apikey:apiKey,Authorization:'Bearer '+token,'Content-Type':compressed.type},body:compressed});if(!res.ok){path=null;throw Error('Photo upload failed: '+res.status)}}
  try{await request('/rest/v1/field_inspections',token,{plant_id:plant.id,checked_on:f.get('date'),condition:f.get('condition'),height:f.get('height')?Number(f.get('height')):null,notes:f.get('notes'),photo_path:path,photo_kind:path?f.get('kind'):null,...(!f.get('historical')&&gps?gps:{})},'POST')}catch(err){if(path)await fetch(base+'/storage/v1/object/plant-photos/'+path,{method:'DELETE',headers:{apikey:apiKey,Authorization:'Bearer '+token}}).catch(()=>{});throw err}
  form.reset();setGps(null);await load();await refresh()
  }catch(e){setError(e.message)}finally{setBusy(false)}}
@@ -17,6 +58,7 @@ export default function FieldMonitoring({plant,admin,token,request,base,apiKey,r
  const photos=rows.filter(r=>r.photo_path),initial=photos.find(r=>r.photo_kind==='Initial'),latest=photos.at(-1)
  const weekOf=d=>Math.floor((Date.parse(d)-Date.parse(plant.planted))/604800000)+1
  const week=Math.max(1,weekOf(day())||1)
- return <section id="field-monitoring" className="soft"><div className="heading"><h2>Field monitoring · {plant.name}</h2><p>Plantation week {week} · Last checked: {rows.at(-1)?.checked_on||'Not recorded'}</p></div><article className="chart"><h3>Weekly watering</h3><p>{water} / {plant.watering_target??'Not set'} watering events this week</p>{plant.watering_target>0&&<progress style={{width:'100%'}} value={Math.min(water,plant.watering_target)} max={plant.watering_target}/>}<h3>Species care requirements</h3><p style={{whiteSpace:'pre-wrap'}}>{plant.care_requirements||'Not recorded. Set species-specific temperature, sunlight, soil and watering guidance.'}</p>{admin&&<form onSubmit={settings}><label>Weekly watering target<input name="target" type="number" min="0" max="21" defaultValue={plant.watering_target??''}/></label><label>Environmental requirements<textarea name="requirements" rows="4" defaultValue={plant.care_requirements||''} placeholder="Temperature, sunlight, soil, rainfall and source of guidance"/></label><button className="button" disabled={busy}>Save care requirements</button></form>}</article><article className="chart"><h3>Initial and latest photographs</h3><div style={{display:'grid',gridTemplateColumns:'repeat(2,minmax(0,1fr))',gap:12}}>{[['Initial',initial],['Latest',latest]].map(([label,r])=><div key={label}><strong>{label}</strong>{r?<><img alt={label+' plant condition'} loading="lazy" style={{width:'100%',aspectRatio:'3/4',objectFit:'cover',borderRadius:12}} src={base+'/storage/v1/object/public/plant-photos/'+r.photo_path}/><p>{r.checked_on}</p>{r.latitude!=null&&<a href={'https://www.google.com/maps?q='+r.latitude+','+r.longitude} target="_blank" rel="noreferrer">GPS location</a>}</>:<p>No photo recorded</p>}</div>)}</div></article><article className="chart"><h3>Weekly inspection history</h3>{Array.from({length:4},(_,i)=>i+1).map(w=>{const list=rows.filter(r=>weekOf(r.checked_on)===w);return <div className="log" key={w}><strong>Week {w}</strong><p>{list.length?list.at(-1).condition:week>=w?'Not recorded':'Upcoming'}</p></div>})}{rows.slice().reverse().map(r=><div className="log" key={r.id}><strong>{r.checked_on} · {r.condition}</strong><p>{r.height!=null?r.height+' cm · ':''}{r.notes}</p>{r.photo_path&&<a href={base+'/storage/v1/object/public/plant-photos/'+r.photo_path} target="_blank" rel="noreferrer">View photograph</a>}{r.latitude!=null&&<p>GPS: {r.latitude.toFixed(5)}, {r.longitude.toFixed(5)} (±{Math.round(r.accuracy)} m)</p>}</div>)}{admin&&<form onSubmit={save}><h3>Record field inspection</h3><label>Date checked<input type="date" name="date" min={plant.planted} max={day()} defaultValue={day()} required/></label><label>Plant condition<select name="condition">{['Not assessed','Healthy','Needs care','Critical','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><label>Observed height (cm)<input name="height" type="number" min=".1" step=".1"/></label><label>Maintenance and observations<textarea name="notes" rows="3"/></label><label>Photo type<select name="kind"><option>Follow-up</option><option>Initial</option></select></label><label>Plant photograph<input type="file" name="photo" accept="image/jpeg,image/png,image/webp"/></label><label><input type="checkbox" name="historical" style={{width:"auto"}}/> Existing photograph — original GPS unavailable</label><button type="button" className="secondary" onClick={locate} disabled={locating||busy}>{locating?'Getting GPS…':'Capture GPS location'}</button><p>{gps?'GPS captured (±'+Math.round(gps.accuracy)+' m)':'Capture GPS only at the plant. Existing photos may be saved without GPS. Photos and recorded location are public.'}</p><button className="button" disabled={busy||locating}>Save inspection</button></form>}{error&&<p role="alert">{error}</p>}</article></section>
+ return <section id="field-monitoring" className="soft"><div className="heading"><h2>Field monitoring · {plant.name}</h2><p>Plantation week {week} · Last checked: {rows.at(-1)?.checked_on||'Not recorded'}</p></div><article className="chart"><h3>Weekly watering</h3><p>{water} / {plant.watering_target??'Not set'} watering events this week</p>{plant.watering_target>0&&<progress style={{width:'100%'}} value={Math.min(water,plant.watering_target)} max={plant.watering_target}/>}<h3>Species care requirements</h3><p style={{whiteSpace:'pre-wrap'}}>{plant.care_requirements||'Not recorded. Set species-specific temperature, sunlight, soil and watering guidance.'}</p>{admin&&<form onSubmit={settings}><label>Weekly watering target<input name="target" type="number" min="0" max="21" defaultValue={plant.watering_target??''}/></label><label>Environmental requirements<textarea name="requirements" rows="4" defaultValue={plant.care_requirements||''} placeholder="Temperature, sunlight, soil, rainfall and source of guidance"/></label><button className="button" disabled={busy}>Save care requirements</button></form>}</article><article className="chart"><h3>Initial and latest photographs</h3><div style={{display:'grid',gridTemplateColumns:'repeat(2,minmax(0,1fr))',gap:12}}>{[['Initial',initial],['Latest',latest]].map(([label,r])=><div key={label}><strong>{label}</strong>{r?<><img alt={label+' plant condition'} loading="lazy" style={{width:'100%',aspectRatio:'3/4',objectFit:'cover',borderRadius:12}} src={base+'/storage/v1/object/public/plant-photos/'+r.photo_path}/><p>{r.checked_on}</p>{r.latitude!=null&&<a href={'https://www.google.com/maps?q='+r.latitude+','+r.longitude} target="_blank" rel="noreferrer">GPS location</a>}</>:<p>No photo recorded</p>}</div>)}</div></article><article className="chart"><h3>Weekly inspection history</h3>{Array.from({length:4},(_,i)=>i+1).map(w=>{const list=rows.filter(r=>weekOf(r.checked_on)===w);return <div className="log" key={w}><strong>Week {w}</strong><p>{list.length?list.at(-1).condition:week>=w?'Not recorded':'Upcoming'}</p></div>})}{rows.slice().reverse().map(r=><div className="log" key={r.id}><strong>{r.checked_on} · {r.condition}</strong><p>{r.height!=null?r.height+' cm · ':''}{r.notes}</p>{r.photo_path&&<a href={base+'/storage/v1/object/public/plant-photos/'+r.photo_path} target="_blank" rel="noreferrer">View photograph</a>}{r.latitude!=null&&<p>GPS: {r.latitude.toFixed(5)}, {r.longitude.toFixed(5)} (±{Math.round(r.accuracy)} m)</p>}</div>)}{admin&&<form onSubmit={save}><h3>Record field inspection</h3><label>Date checked<input type="date" name="date" min={plant.planted} max={day()} defaultValue={day()} required/></label><label>Plant condition<select name="condition">{['Not assessed','Healthy','Needs care','Critical','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><label>Observed height (cm)<input name="height" type="number" min=".1" step=".1"/></label><label>Maintenance and observations<textarea name="notes" rows="3"/></label><label>Photo type<select name="kind"><option>Follow-up</option><option>Initial</option></select></label><label>Plant photograph<input type="file" name="photo" accept="image/jpeg,image/png,image/webp"/></label><label><input type="checkbox" name="historical" style={{width:"auto"}}/> Existing photograph — original GPS unavailable</label><button type="button" className="secondary" onClick={locate} disabled={locating||busy}>{locating?'Getting GPS…':'Capture GPS location'}</button><p>{gps?'GPS captured (±'+Math.round(gps.accuracy)+' m)':'Capture GPS only at the plant. Existing photos may be saved without GPS. Photos and recorded location are public.'}</p><button className="button" disabled={busy||locating}>{busy?'Processing and saving...':'Save inspection'}</button></form>}{error&&<p role="alert">{error}</p>}</article></section>
 }
+
 
