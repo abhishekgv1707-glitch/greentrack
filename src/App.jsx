@@ -200,6 +200,7 @@ function AdminDesk({session,logout,exportData,setPlants}){
   </section>
 }
 function App(){
+ const [menu,setMenu]=useState(false)
  const controls=useRef(null)
  function logout(){setMenu(false);setSession(null);navigate('/login',{replace:true})}
  useEffect(()=>{
@@ -214,7 +215,7 @@ function App(){
 const [species,setSpecies]=useState('')
  const route=useLocation(),navigate=useNavigate(); const path=route.pathname; const match=matchPath({path:"/plants/:id/*",end:true},path)||matchPath("/admin/inspection/:id",path)||matchPath("/admin/edit/:id",path); const requestedId=match?.params.id;
  useEffect(()=>{setSpecies("");setMenu(false);window.scrollTo(0,0)},[path]);
-const [plants,setPlants]=useState([]),[search,setSearch]=useState(''),[filter,setFilter]=useState('All'),[menu,setMenu]=useState(false),[scan,setScan]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('')
+const [plants,setPlants]=useState([]),[search,setSearch]=useState(''),[filter,setFilter]=useState('All'),[scan,setScan]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('')
 const [session,setSession]=useState(()=>{try{return JSON.parse(sessionStorage.getItem("gt-admin")||"null")}catch{return null}}),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true)
 useEffect(()=>{if(path!=='/scan')setScan(false)},[path]);
 const admin=session?.user?.id===adminId && !!session?.access_token
