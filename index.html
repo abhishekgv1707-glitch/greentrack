@@ -7,7 +7,15 @@
     <title>greentrack</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div style="font:16px system-ui;color:#164936;padding:12vh 8%">
+        <strong style="font-size:26px">GreenTrack</strong>
+        <p role="status">Opening GreenTrack…</p>
+        <noscript>Enable JavaScript to use GreenTrack.</noscript>
+        <div id="slow" hidden>Taking longer than expected. Check your connection and <a href="">reload this page</a>.</div>
+      </div>
+    </div>
+    <script>setTimeout(function(){var node=document.getElementById('slow');if(node)node.hidden=false},8000)</script>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>
