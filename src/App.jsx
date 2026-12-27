@@ -1,6 +1,6 @@
 import {BrowserRouter,Link,Navigate,useLocation,useNavigate,matchPath} from 'react-router-dom'
 import {useState,useEffect,useRef} from 'react'
-import {Sprout,Menu,X,QrCode,Plus,MapPin,Download} from 'lucide-react'
+import {Sprout,EllipsisVertical,X,QrCode,Plus,MapPin,Download} from 'lucide-react'
 import {QRCodeSVG} from 'qrcode.react'
 
 import {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid} from 'recharts'
@@ -110,7 +110,89 @@ function PlantSummary({plant}){
  {plant.care_requirements&&<p>Saved care plan · {plant.care_requirements}</p>}
  <Guide name={plant.name}/></article>
 }
+function reviewPlant(plant,checks,date){
+  const rows=checks.filter(r=>r.plant_id===plant.id)
+  const completed=new Set(rows.map(r=>r.inspection_week).filter(w=>w>=1&&w<=4))
+  const days=Math.floor((Date.parse(date)-Date.parse(plant.planted))/86400000)
+  const missing=[1,2,3,4].filter(w=>days>=7*(w-1)&&!completed.has(w))
+  const latest=rows.find(r=>r.condition&&r.condition!=='Not assessed')
+  const health=latest?.condition||plant.health
+  const active=health!=='Dead'
+  const water=weekly(plant,new Date(date+'T12:00:00'))
+  const tasks=[]
+  if(['Critical','Needs care'].includes(health))tasks.push(['Health',health])
+  if(active&&missing.length)tasks.push(['Inspections','Check week '+missing.join(', ')])
+  if(active&&water.remaining)tasks.push(['Watering',water.summary])
+  if(active&&plant.watering_target==null)tasks.push(['Setup','Set watering target'])
+  if(active&&!rows.some(r=>r.photo_kind==='Initial'&&r.photo_path))tasks.push(['Setup','Add initial photo'])
+  if(health==='Not assessed')tasks.push(['Health','Assess condition'])
+  return {plant,health,tasks,completed:completed.size,latest}
+}
+
+function AdminDesk({session,logout,exportData,setPlants}){
+  const [data,setData]=useState(null),[failure,setFailure]=useState('')
+  const [filter,setFilter]=useState('All'),[search,setSearch]=useState(''),[version,setVersion]=useState(0)
+  useEffect(()=>{
+    let live=true
+    async function read(){
+      const user=await request('/auth/v1/user',session.access_token)
+      if(user.id!==adminId)throw Error('Administrator access required.')
+      const [plants,checks]=await Promise.all([readPlants(),request('/rest/v1/field_inspections?select=plant_id,checked_on,condition,inspection_week,photo_kind,photo_path&order=checked_on.desc,id.desc',session.access_token)])
+      if(live){setPlants(plants);setData({plants,checks,email:user.email})}
+    }
+    read().catch(e=>{if(live)setFailure(e.message)})
+    return ()=>{live=false}
+  },[session.access_token,version,setPlants])
+  function reload(){setFailure('');setData(null);setVersion(v=>v+1)}
+  if(failure)return <section><p role="alert">{failure}</p><button className="secondary" onClick={reload}>Retry</button> <button className="button" onClick={logout}>Sign out</button></section>
+  if(!data)return <section role="status">Checking administrator access and loading records…</section>
+  const now=new Date()
+  const date=new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString().slice(0,10)
+  const records=data.plants.map(p=>reviewPlant(p,data.checks,date))
+  const matches=(r,k)=>k==='All'||r.tasks.some(([type])=>type===k)
+  const list=records.filter(r=>matches(r,filter)&&[r.plant.name,r.plant.location,r.plant.id].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
+  list.sort((a,b)=>Number(b.health==='Critical')-Number(a.health==='Critical')||b.tasks.length-a.tasks.length)
+  return <section className="desk">
+    <aside>
+      <div><small>GREENTRACK / ADMIN</small><h2>Field overview</h2><p>{data.email}</p></div>
+      <Link to="/admin/register"><Plus size={18}/> Register plant</Link>
+      <button onClick={reload}>Refresh records</button>
+      <button onClick={exportData}><Download size={16}/> Export records</button>
+      <button onClick={logout}>Sign out</button>
+    </aside>
+    <div className="desk-body">
+      <h2>Admin dashboard</h2>
+      <p>{records.filter(r=>r.tasks.length).length} of {records.length} plants have open tasks. Choose a category to filter.</p>
+      <div className="desk-counts">{['All','Health','Inspections','Watering','Setup'].map(k=>
+        <button key={k} aria-pressed={filter===k} onClick={()=>setFilter(k)}><strong>{records.filter(r=>matches(r,k)).length}</strong>{k==='All'?'All plants':k}</button>)}</div>
+      <input type="search" placeholder="Search by ID, species or location" aria-label="Search plants" value={search} onChange={e=>setSearch(e.target.value)}/>
+      <p>Weeks start on planting day. Health uses the latest assessed inspection, falling back to the plant record.</p>
+      {!list.length&&<p role="status">{records.length?'No plants match these filters.':'Register your first plant to begin.'}</p>}
+      {list.map(({plant:p,health,tasks,completed,latest})=>{
+        const id=encodeURIComponent(p.id)
+        return <article key={p.id}>
+          <div className="desk-head"><h3>{p.name} · {p.id}</h3><span data-health={health}>{health}</span></div>
+          <p>{p.location} · {completed}/4 weeks recorded {latest&&' · Assessed '+latest.checked_on}</p>
+          <progress max="4" value={completed} aria-label="Weeks recorded"/>
+          <div className="desk-tasks">{tasks.length?tasks.map(([type,label])=><Link key={label} to={type==='Watering'?'/plants/'+id+'/maintenance':'/admin/inspection/'+id}>{label} →</Link>):'No pending tasks'}</div>
+          <div className="route-actions"><Link className="button" to={'/admin/inspection/'+id}>Inspections</Link><Link className="secondary" to={'/plants/'+id+'/maintenance'}>Care log</Link><Link className="secondary" to={'/admin/edit/'+id}>Edit details</Link><Link className="secondary" to={'/plants/'+id}>Profile</Link></div>
+        </article>
+      })}
+    </div>
+  </section>
+}
 function App(){
+ const controls=useRef(null)
+ function logout(){setMenu(false);setSession(null);navigate('/login',{replace:true})}
+ useEffect(()=>{
+   if(!menu)return
+   const outside=e=>{if(!controls.current?.contains(e.target))setMenu(false)}
+   const escape=e=>{if(e.key==='Escape'){setMenu(false);controls.current?.querySelector('button')?.focus()}}
+   document.addEventListener('pointerdown',outside)
+   document.addEventListener('keydown',escape)
+   return ()=>{document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',escape)}
+ },[menu])
+
 const [species,setSpecies]=useState('')
  const route=useLocation(),navigate=useNavigate(); const path=route.pathname; const match=matchPath({path:"/plants/:id/*",end:true},path)||matchPath("/admin/inspection/:id",path)||matchPath("/admin/edit/:id",path); const requestedId=match?.params.id;
  useEffect(()=>{setSpecies("");setMenu(false);window.scrollTo(0,0)},[path]);
@@ -128,7 +210,7 @@ useEffect(()=>{
 },[notice])
 async function refresh(){setPlants(await readPlants())}
 useEffect(()=>{readPlants().then(setPlants).catch(e=>setError(e.message)).finally(()=>setLoading(false))},[])
-async function login(e){e.preventDefault();const f=new FormData(e.currentTarget);setBusy(true);try{const a=await request('/auth/v1/token?grant_type=password',null,{email:f.get('email'),password:f.get('password')},'POST');if(a.user?.id!==adminId)throw new Error('Administrator access required.');setSession(a);navigate(route.state?.from||'/admin',{replace:true});setNotice('Administrator signed in.')}catch(e){setError(e.message)}finally{setBusy(false)}}
+async function login(e){e.preventDefault();const f=new FormData(e.currentTarget);setBusy(true);try{const a=await request('/auth/v1/token?grant_type=password',null,{email:f.get('email'),password:f.get('password')},'POST');if(a.user?.id!==adminId)throw new Error('Administrator access required.');setSession(a);navigate(route.state?.from||'/admin/dashboard',{replace:true});setNotice('Administrator signed in.')}catch(e){setError(e.message)}finally{setBusy(false)}}
 async function write(fn){if(!admin||busy)return;setBusy(true);setError('');try{await fn();await refresh();setNotice('Saved to shared database.')}catch(e){setError(e.message);try{await refresh()}catch{/* retain error */}}finally{setBusy(false)}}
 const p=plants.find(x=>x.id===requestedId)||{id:'',name:'No plant selected',location:'',planted:'',health:'Not assessed',measurements:[],logs:[]}
 const initial=p.measurements[0]?.height??0,current=p.measurements.at(-1)?.height??0,growth=current-initial
@@ -141,15 +223,22 @@ function maintain(e){e.preventDefault();const form=e.currentTarget,f=new FormDat
 function exportData(){const u=URL.createObjectURL(new Blob([JSON.stringify(plants,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='greentrack-records.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
 function scanned(value){let target=value;try{const u=new URL(value);target=u.searchParams.get('plant')||matchPath('/plants/:id',u.pathname)?.params.id||value}catch{/* plain ID */}if(plants.some(x=>x.id===target)){setScan(false);select(target)}else setNotice('QR does not match a plant in the shared database.')}
 const visible=plants.filter(x=>(x.id+' '+x.name+' '+x.location).toLowerCase().includes(search.toLowerCase())&&(filter==='All'||x.health===filter))
-return <><header><Link className="brand" to="/"><Sprout/>GreenTrack</Link><button className="menu" aria-label="Toggle menu" aria-expanded={menu} onClick={()=>setMenu(!menu)}>{menu?<X/>:<Menu/>}</button><nav className={menu?'open':''}>{[['Home','/'],['Plants','/plants'],['Scan QR','/scan'],['Admin',admin?'/admin':'/login']].map(([n,h])=><Link key={h} to={h} onClick={()=>setMenu(false)}>{n}</Link>)}</nav></header><main className="routed-main"><div className="route-back">{path!=='/'&&<Link to={requestedId?(path===plantPath?'/plants':path.startsWith('/admin/')?'/admin':plantPath):path.startsWith('/admin/')?'/admin':'/'}>← Back</Link>}</div>{(()=>{
+return <><header><Link className="brand" to="/"><Sprout/>GreenTrack</Link><nav>{[['Home','/'],['Plants','/plants'],['Scan QR','/scan']].map(([n,h])=><Link key={h} to={h}>{n}</Link>)}</nav>
+<div className="controls" ref={controls}>
+<button aria-label="More options and admin dashboard" aria-expanded={menu} onClick={()=>setMenu(!menu)}>{menu?<X/>:<EllipsisVertical/>}</button>
+{menu&&<div className="pop" onClick={()=>setMenu(false)}>
+<Link to="/">Home</Link><Link to="/plants">Plants</Link><Link to="/scan">Scan QR</Link>
+<Link className="desk-link" to="/admin/dashboard">Admin dashboard<small>{admin?'Open control panel':'Administrator sign-in'}</small></Link>
+{admin&&<button onClick={logout}>Sign out</button>}</div>}</div></header><main className="routed-main"><div className="route-back">{path!=='/'&&path!=='/admin/dashboard'&&<Link to={requestedId?(path===plantPath?'/plants':path.startsWith('/admin/')?'/admin':plantPath):path.startsWith('/admin/')?'/admin':'/'}>← Back</Link>}</div>{(()=>{
 const legacy=new URLSearchParams(route.search).get('plant'); if(path==='/'&&legacy)return <Navigate replace to={'/plants/'+encodeURIComponent(legacy)}/>;
 if(path.startsWith('/admin')&&!admin)return <Navigate replace to="/login" state={{from:path}}/>;
 if(requestedId&&loading)return <section><p>Loading plant…</p></section>;
 if(requestedId&&!p.id)return <section><h2>Plant not found</h2><Link to="/plants">Explore plants</Link></section>;
 if(path==='/')return <><section className="hero" id="home"><div><span className="tag">SJBIT · COMMUNITY AFFORESTATION</span><h1>Grow a greener <em>tomorrow.</em></h1><p>Register saplings, monitor growth and maintain a digital record of plantation activities.</p><div className="actions"><Link className="button" to="/plants"><Sprout size={18}/> Explore plants</Link><Link className="secondary" to="/scan"><QrCode size={18}/> Scan QR</Link><Link className="secondary" to={admin?"/admin":"/login"}>Admin access</Link></div></div><div className="visual"><Sprout size={100}/><h2>Plant. Protect.<br/>Track. Grow.</h2><span>{plants.length} registered plant records</span></div></section><div className="stats">{[[plants.length,'Registered'],[plants.filter(x=>x.health==='Healthy').length,'Healthy'],[plants.reduce((n,x)=>n+x.measurements.length,0),'Measurements'],[plants.reduce((n,x)=>n+x.logs.length,0),'Care logs']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div></>;
-if(path==='/login')return <section id="admin"><article className="chart">{admin?<><p>Administrator signed in</p><button className="secondary" onClick={()=>{setSession(null);navigate('/login')}}>Sign out</button></>:<form onSubmit={login}><h3>Administrator login</h3><label>Email<input name="email" type="email" required/></label><label>Password<input name="password" type="password" required/></label><button className="button" disabled={busy}>Sign in</button></form>}{loading&&<p>Loading shared records…</p>}</article></section>;
+if(path==='/login')return <section id="admin"><article className="chart">{admin?<><p>Administrator signed in</p><button className="secondary" onClick={()=>{setSession(null);navigate('/login')}}>Sign out</button></>:<form onSubmit={login}><h3>Admin dashboard</h3><p>Sign in with your administrator account to manage field tasks.</p><label>Email<input name="email" autoComplete="username" type="email" required/></label><label>Password<input name="password" autoComplete="current-password" type="password" required/></label><button className="button" disabled={busy}>Sign in</button></form>}{loading&&<p>Loading shared records…</p>}</article></section>;
 if(path==='/plants')return <section id="plants"><div className="heading"><h2>Plant catalogue</h2><p>Search and select a plant to view its record.</p></div><div className="filters"><input aria-label="Search plants" placeholder="Search name, ID or location" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="Health filter" value={filter} onChange={e=>setFilter(e.target.value)}>{['All','Healthy','Needs care','Critical','Not assessed','Dead'].map(x=><option key={x}>{x}</option>)}</select></div><div className="plant-grid">{visible.map(x=><article key={x.id}><PlantPhoto plant={x}/><span className="tag">{x.id}</span><h3>{x.name}</h3><p><MapPin size={15}/> {x.location}</p><p><span data-health={x.health}>{x.health}</span> · {(x.measurements.at(-1)?.height??'—')} cm</p><button className="button" onClick={()=>select(x.id)}>Open record</button></article>)}</div>{!visible.length&&<p>No matching plants.</p>}</section>;
-if(path==='/admin')return <><section><div className="heading"><h2>Admin Dashboard</h2><p>{plants.filter(x=>x.health!=='Dead'&&weekly(x).remaining>0).length} below weekly watering target · {plants.filter(x=>['Critical','Needs care'].includes(x.health)).length} need attention</p></div><div className="route-actions"><Link className="button" to="/admin/register"><Plus size={18}/> Register plant</Link><button className="secondary" onClick={()=>{setSession(null);navigate('/login')}}>Sign out</button></div><div className="plant-grid">{plants.map(x=><article key={x.id}><span className="tag">{x.id}</span><h3>{x.name}</h3><Status plant={x}/><div className="route-actions"><Link className="button" to={'/admin/inspection/'+encodeURIComponent(x.id)}>Field Inspection</Link><Link className="secondary" to={'/plants/'+encodeURIComponent(x.id)}>Plant Profile</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(x.id)}>Edit details</Link></div></article>)}</div></section><section><div className="heading"><h2>Project & records</h2><p>Department of ISE · SJB Institute of Technology · Community afforestation</p><p>Records are stored in the shared database. Export a backup if needed.</p><button className="button" onClick={exportData}><Download size={18}/> Export records</button></div></section></>;
+if(path==='/admin')return <Navigate replace to="/admin/dashboard"/>
+if(path==='/admin/dashboard')return <AdminDesk session={session} logout={logout} exportData={exportData} setPlants={setPlants}/>
 if(requestedId&&path.startsWith('/admin/edit/'))return <section><div className="heading"><h2>Edit {p.id}</h2></div><article className="chart"><form key={p.id} onSubmit={edit}><label>Species<input name="name" defaultValue={p.name} required/></label><label>Location<input name="location" defaultValue={p.location} required/></label><label>Plantation date<input name="date" type="date" defaultValue={p.planted} max={today()} required/></label><label>Health<select name="health" defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><button className="button" disabled={busy}>Save details</button></form></article></section>;
 if(path==='/admin/register')return <section id="register"><div className="heading"><h2>Register a sapling</h2></div><article className="chart">{admin?<form onSubmit={register}><label>Unique plant ID<input name="id" placeholder="GT-02" pattern="[A-Za-z0-9-]+" required/></label><label>Species<select name="name" onChange={e=>setSpecies(e.target.value)} defaultValue="" required>
 <option value="" disabled>Select plant species</option>
