@@ -45,19 +45,66 @@ function GrowthPlot({p}){
  const {ResponsiveContainer,LineChart,Line,XAxis,YAxis,Tooltip,CartesianGrid}=lib
  return <ResponsiveContainer width="100%" height="100%"><LineChart data={p.measurements}><CartesianGrid strokeDasharray="3 3"/><XAxis dataKey="measured" tick={{fontSize:10}}/><YAxis width={40}/><Tooltip/><Line type="linear" dataKey="height" stroke="#287144" strokeWidth={3} isAnimationActive={false}/></LineChart></ResponsiveContainer>
 }
-function Scanner({onScan}){
- const ref=useRef(onScan),[failure,setFailure]=useState('')
- useEffect(()=>{ref.current=onScan},[onScan])
+function findPlants(plants,input){
+ const term=input.trim().toLowerCase()
+ if(!term)return []
+ const exact=plants.find(p=>p.id.toLowerCase()===term)
+ if(exact)return [exact]
+ return plants.filter(p=>[p.name,p.location,p.id].some(v=>v?.toLowerCase().includes(term)))
+}
+
+function PlantFinder({plants,loading,onScan,select}){
+ const [query,setQuery]=useState(''),[source,setSource]=useState(null),[issue,setIssue]=useState('')
+ const file=useRef(null),callback=useRef(onScan)
+ useEffect(()=>{callback.current=onScan},[onScan])
  useEffect(()=>{
-   let active=true,scanner
-   import('html5-qrcode').then(({Html5QrcodeScanner})=>{
-     if(!active)return
-     scanner=new Html5QrcodeScanner('reader',{fps:10,qrbox:220},false)
-     scanner.render(value=>ref.current(value),()=>{})
-   }).catch(()=>{if(active)setFailure('Scanner unavailable. Open the plant catalogue or retry.')})
-   return ()=>{active=false;scanner?.clear().catch(()=>{})}
- },[])
- return <><div id="reader"/>{failure&&<p role="alert">{failure}</p>}</>
+   if(!source)return
+   let live=true,reader,started=false,handled=false
+   async function stop(){
+     if(started){started=false;await reader.stop().catch(()=>{})}
+   }
+   function accept(value){
+     if(!live||handled)return
+     handled=true
+     setSource(null)
+     callback.current(value.trim())
+   }
+   async function run(){
+     try{
+       const {Html5Qrcode}=await import('html5-qrcode')
+       if(!live)return
+       reader=new Html5Qrcode('reader')
+       if(source==='camera'){
+         await reader.start({facingMode:'environment'},{fps:10},accept,()=>{})
+         started=true
+         if(!live)await stop()
+       }else accept(await reader.scanFile(source,false))
+     }catch{
+       if(!live||handled)return
+       setIssue(source==='camera'?'Camera unavailable. Allow camera access or choose a QR image.':'Could not read a QR code. Try a clearer photo or search below.')
+       setSource(null)
+     }
+   }
+   run()
+   return ()=>{live=false;void stop()}
+ },[source])
+ const results=findPlants(plants,query)
+ return <section id="scan" style={{maxWidth:720,margin:'auto'}}>
+   <div className="heading"><h2>Find a plant</h2><p>Scan its tag or search by name or location.</p></div>
+   <article className="chart" style={{display:'grid',gap:14}}>
+     <button className="button" disabled={loading} onClick={()=>{setIssue('');setSource(source?null:'camera')}}>{source?<><X size={19}/>Close scanner</>:<><QrCode size={20}/>Scan QR code</>}</button>
+     {source&&<div role="status">{source==='camera'?'Point your camera at the plant tag.':'Reading image…'}<div id="reader" style={{width:'100%',overflow:'hidden',borderRadius:12}}/></div>}
+     {!source&&<button className="secondary" disabled={loading} onClick={()=>file.current.click()}>Choose QR image</button>}
+     <input hidden style={{display:'none'}} ref={file} type="file" accept="image/*" onChange={e=>{const image=e.target.files?.[0];e.target.value='';if(image){setIssue('');setSource(image)}}}/>
+     {issue&&<p role="alert">{issue}</p>}
+     <label>Search plants<input type="search" placeholder="Try Mango or SJBIT" value={query} onFocus={()=>setSource(null)} onChange={e=>{setQuery(e.target.value);setIssue('')}} onKeyDown={e=>{if(e.key==='Enter'&&results.length===1)select(results[0].id)}}/></label>
+     {loading?<span role="status">Loading plants…</span>:query.trim()&&!results.length?<span role="status">No match. Try another name or location.</span>:null}
+     {results.slice(0,8).map(p=><button key={p.id} className="secondary" style={{display:'grid',justifyContent:'stretch',textAlign:'left',overflowWrap:'anywhere'}} onClick={()=>select(p.id)}>
+       <strong>{p.name}</strong><small>{p.location} · {p.id}</small></button>)}
+     {results.length>8&&<small>Showing 8 of {results.length}. Type more to narrow the list.</small>}
+     <Link style={{textAlign:'center',padding:10}} to="/plants">Browse all plants →</Link>
+   </article>
+ </section>
 }
 const guidance = {
   Neem:'Full sun · warm, free-draining soil. Avoid standing water.',
@@ -357,9 +404,9 @@ function App(){
 
  const route=useLocation(),navigate=useNavigate(); const path=route.pathname; const match=matchPath({path:"/plants/:id/*",end:true},path)||matchPath("/admin/inspection/:id",path)||matchPath("/admin/edit/:id",path); const requestedId=match?.params.id;
  useEffect(()=>{setMenu(false);window.scrollTo(0,0)},[path]);
-const [plants,setPlants]=useState([]),[search,setSearch]=useState(''),[filter,setFilter]=useState('All'),[scan,setScan]=useState(false),[notice,setNotice]=useState(''),[error,setError]=useState('')
+const [plants,setPlants]=useState([]),[search,setSearch]=useState(''),[filter,setFilter]=useState('All'),[notice,setNotice]=useState(''),[error,setError]=useState('')
 const [session,setSession]=useState(()=>{try{return JSON.parse(sessionStorage.getItem("gt-admin")||"null")}catch{return null}}),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true)
-useEffect(()=>{if(path!=='/scan')setScan(false)},[path]);
+
 const admin=session?.user?.id===adminId && !!session?.access_token
  useEffect(()=>{try{if(session)sessionStorage.setItem('gt-admin',JSON.stringify(session));else sessionStorage.removeItem('gt-admin')}catch{}},[session])
  useEffect(()=>{if(!session?.refresh_token)return;let active=true;const renew=async()=>{try{const next=await request('/auth/v1/token?grant_type=refresh_token',null,{refresh_token:session.refresh_token},'POST');if(active)setSession(next)}catch{if(active){setSession(null);setError('Session expired. Please sign in again.')}}};const timer=setTimeout(renew,Math.max(0,(session.expires_at||0)*1000-Date.now()-60000));return()=>{active=false;clearTimeout(timer)}},[session])
@@ -389,7 +436,7 @@ function edit(e){e.preventDefault();const f=new FormData(e.currentTarget);write(
 function measure(e){e.preventDefault();const form=e.currentTarget,f=new FormData(form);write(async()=>{await request('/rest/v1/measurements',session.access_token,{plant_id:p.id,measured_on:f.get('date'),height:Number(f.get('height'))},'POST');form.reset()})}
 function maintain(e){e.preventDefault();const form=e.currentTarget,f=new FormData(form);write(async()=>{await request('/rest/v1/maintenance_logs',session.access_token,{plant_id:p.id,activity_date:f.get('date'),activity:f.get('task'),notes:f.get('note')},'POST');try{await request('/rest/v1/plants?id=eq.'+encodeURIComponent(p.id),session.access_token,{health:f.get('health')},'PATCH')}catch(e){throw new Error('Care log saved but health update failed: '+e.message)}form.reset()})}
 function exportData(){const u=URL.createObjectURL(new Blob([JSON.stringify(plants,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='greentrack-records.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
-function scanned(value){let target=value;try{const u=new URL(value);target=u.searchParams.get('plant')||matchPath('/plants/:id',u.pathname)?.params.id||value}catch{/* plain ID */}if(plants.some(x=>x.id===target)){setScan(false);select(target)}else setNotice('QR does not match a plant in the shared database.')}
+function scanned(value){let target=value;try{const u=new URL(value);target=u.searchParams.get('plant')||matchPath('/plants/:id',u.pathname)?.params.id||value}catch{/* plain ID */}if(plants.some(x=>x.id===target)){select(target)}else setNotice('QR does not match a plant in the shared database.')}
 const visible=plants.filter(x=>(x.id+' '+x.name+' '+x.location).toLowerCase().includes(search.toLowerCase())&&(filter==='All'||x.health===filter))
 return <><header><Link className="brand" to="/"><Sprout/>GreenTrack</Link><nav>{[['Home','/'],['Plants','/plants'],['Scan QR','/scan']].map(([n,h])=><Link key={h} to={h}>{n}</Link>)}</nav>
 <div className="controls" ref={controls}>
@@ -409,7 +456,7 @@ if(path==='/admin')return <Navigate replace to="/admin/dashboard"/>
 if(path==='/admin/dashboard')return <AdminDesk session={session} logout={logout} exportData={exportData} setPlants={setPlants}/>
 if(requestedId&&path.startsWith('/admin/edit/'))return <section><div className="heading"><h2>Edit {p.id}</h2></div><article className="chart"><form key={p.id} onSubmit={edit}><SpeciesPicker plants={plants} initial={p.name}/><LocationPicker plants={plants} initial={p.location}/><label>Plantation date<input name="date" type="date" defaultValue={p.planted} max={today()} required/></label><label>Health<select name="health" defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><button className="button" disabled={busy}>Save details</button></form></article></section>;
 if(path==='/admin/register')return <section id="register"><div className="heading"><h2>Register a sapling</h2></div><article className="chart">{admin?<form onSubmit={register}><p>GreenTrack creates the ID and QR code automatically.</p><SpeciesPicker plants={plants}/><LocationPicker plants={plants}/><label>Plantation date<input name="date" type="date" defaultValue={today()} required/></label><label>Initial height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1"/></label><p>Leave height blank if not measured. Add your initial photo on the next page.</p><button className="button" disabled={busy}>Register plant</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>;
-if(path==='/scan')return <section id="scan"><div className="heading"><h2>Scan a plant QR</h2><p>Camera access requires HTTPS or localhost. You can also enter an ID.</p></div><article className="chart"><button className="button" onClick={()=>setScan(!scan)}>{scan?'Close scanner':'Open camera / image scanner'}</button>{scan&&<Scanner onScan={scanned}/>}<form onSubmit={e=>{e.preventDefault();scanned(String(new FormData(e.currentTarget).get('code')).trim().toUpperCase())}}><label>Plant ID<input name="code" placeholder="GT-01" required/></label><button className="secondary">Find plant</button></form></article></section>;
+if(path==='/scan')return <PlantFinder plants={plants} loading={loading} onScan={scanned} select={select}/>;
 if(requestedId&&path===plantPath)return <section className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name}</h2><p><Place value={p.location}/> · Planted {p.planted}</p><p>{p.health} · Initial {p.measurements.length?initial+' cm':'Not measured'} · Latest {p.measurements.length?current+' cm':'Not measured'}</p></div><div className="route-actions"><Link className="button" to={plantPath+'/growth'}>Growth & Photos</Link><Link className="secondary" to={plantPath+'/maintenance'}>Maintenance History</Link>{admin?<><Link className="secondary" to={'/admin/inspection/'+encodeURIComponent(p.id)}>Field Inspection</Link><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link></>:<Link className="secondary" to="/login" state={{from:path}}>Administrator sign in</Link>}</div><PlantSummary key={p.id} plant={p}/><article className="chart"><PlantPhoto plant={p}/>{p.photo&&<p>Photo record: {p.photo.checked_on}</p>}</article><article className="qr-paper"><QRCodeSVG value={url.href} size={180} marginSize={4}/><strong>{p.id} · {p.name}</strong><p>QR opens this plant ID. Records are shared across devices.</p></article></section>;
 if(requestedId&&path===plantPath+'/growth')return <><section id="profile" className="soft"><div className="heading"><span className="tag">{p.id}</span><h2>{p.name} · Growth record</h2><p><Place value={p.location}/> · Planted {p.planted}</p></div><div className="stats profile-stats">{[[p.measurements.length?initial+' cm':'Not measured','Initial'],[p.measurements.length?current+' cm':'Not measured','Latest'],[p.measurements.length>1?Number(growth.toFixed(2))+' cm':'—','Change'],[p.measurements.length>1&&initial?(growth/initial*100).toFixed(1)+'%':'—','Relative growth']].map(([v,l])=><article key={l}><strong>{v}</strong><p>{l}</p></article>)}</div><article className="chart"><div className="route-actions">{admin&&<><Link className="secondary" to={'/admin/edit/'+encodeURIComponent(p.id)}>Edit plant details</Link><Link className="secondary" to={plantPath+'/maintenance'}>Record watering / care</Link></>}</div><h3>Height history (cm)</h3><div style={{height:250,minWidth:0}}>{p.measurements.length?<GrowthPlot p={p}/>:<p>Add a measurement to start the chart.</p>}</div>{admin&&p.id?<form onSubmit={measure}><h3>Add measurement</h3><label>Date<input name="date" type="date" defaultValue={today()} required/></label><label>Height (cm)<input name="height" type="number" min="0.1" max="100000" step="0.1" required/></label><button className="button" disabled={busy}>Save measurement</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}</article></section>{p.id&&<FieldMonitoring key={p.id} loginPath={path} plant={p} admin={admin} token={session?.access_token} request={request} base={base} apiKey={apiKey} refresh={refresh}/>}</>;
 if(requestedId&&path===plantPath+'/maintenance')return <section id="maintenance" className="soft"><div className="heading"><h2>Maintenance · {p.id}</h2><p>{p.name} · {weekly(p).summary}</p></div><article className="chart">{admin&&p.id?<form onSubmit={maintain}><label>Date<input name="date" type="date" min={p.planted} max={today()} defaultValue={today()} required/></label><label>Activity<select name="task"><option>Watering</option><option>Weeding</option><option>Inspection</option><option>Protection</option></select></label><label>Health<select name="health" key={p.id} defaultValue={p.health}>{['Not assessed','Healthy','Needs care','Critical','Dead'].map(x=><option key={x}>{x}</option>)}</select></label><label>Notes<textarea name="note" rows="3"/></label><button className="button" disabled={busy}>Save care log</button></form>:<p><Link className="secondary" to="/login" state={{from:path}}>Administrator sign in to edit</Link></p>}<h3>Care history</h3>{p.logs.length?p.logs.map((l,i)=><div className="log" key={i}><strong>{l.task} · {l.date}</strong><p>{l.note}</p></div>):<p>No care logs yet.</p>}</article></section>;
